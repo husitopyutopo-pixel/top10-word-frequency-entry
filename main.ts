@@ -1,143 +1,85 @@
-// Top-10 word frequency over lowercase ASCII words.
-// Words are maximal runs of bytes a-z; every other byte separates.
-// Counting uses an open-addressing table keyed by the word bytes
-// themselves: a slot stores where its word first occurred in the
-// input buffer, and probes compare the full byte sequence, so hash
-// collisions (crafted or accidental) can never merge two words and
-// long words sharing a long prefix stay distinct.
-// Determinism: the scan is a single left-to-right pass, ties break
-// purely on count then byte order, and nothing reads the clock, a
-// random source, or the network, so two runs write identical bytes.
-// require() instead of import keeps Node's module loading on the
-// plain CommonJS path for this single-file program.
-const { readdirSync, readFileSync, writeFileSync } = require('node:fs');
+// CommonJS require on purpose: an import here makes Node detect the module
+// type and reparse this file as ESM, which costs startup CPU on every run
+// for no benefit. Plain JavaScript also needs no type stripping work.
+const { readFileSync, writeFileSync, readdirSync, mkdirSync } =
+  require('node:fs');
 
+// Top-10 word frequency in one pass. The file is read as latin1, so each
+// character code is exactly one input byte and string order on these
+// lowercase words is byte-lexicographic order, prefix word first.
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const name = readdirSync(inDir).find((f) => f.endsWith('.in'));
-const buf = readFileSync(inDir + '/' + name);
-const n = buf.length;
-
-// Table capacity: a power of two comfortably above the distinct-word
-// count a file of this size can hold, grown on demand if load rises.
-let cap = 1 << 15;
-while (cap < n / 4 && cap < 1 << 19) cap <<= 1;
-let mask = cap - 1;
-let starts = new Int32Array(cap).fill(-1);
-let lens = new Int32Array(cap);
-let counts = new Uint32Array(cap);
-let hashes = new Uint32Array(cap);
-let distinct = 0;
-
-function grow() {
-  const oldStarts = starts, oldLens = lens, oldCounts = counts, oldHashes = hashes;
-  cap <<= 1;
-  mask = cap - 1;
-  starts = new Int32Array(cap).fill(-1);
-  lens = new Int32Array(cap);
-  counts = new Uint32Array(cap);
-  hashes = new Uint32Array(cap);
-  for (let i = 0; i < oldStarts.length; i++) {
-    if (oldStarts[i] < 0) continue;
-    let slot = oldHashes[i] & mask;
-    while (starts[slot] >= 0) slot = (slot + 1) & mask;
-    starts[slot] = oldStarts[i];
-    lens[slot] = oldLens[i];
-    counts[slot] = oldCounts[i];
-    hashes[slot] = oldHashes[i];
-  }
+const names = readdirSync(inDir);
+let inName = '';
+for (let i = 0; i < names.length; i++) {
+  if (names[i].endsWith('.in')) { inName = names[i]; break; }
 }
+const text = readFileSync(inDir + '/' + inName, 'latin1');
+const n = text.length;
 
-function sameWord(slot, start, len) {
-  if (lens[slot] !== len) return false;
-  const s = starts[slot];
-  for (let i = 0; i < len; i++) if (buf[s + i] !== buf[start + i]) return false;
-  return true;
-}
-
+// Count in a Map keyed by the word itself. That keeps the word
+// "constructor" an ordinary key (a plain object would miscount it) and
+// means crafted hash collisions can never merge two different words:
+// the engine compares the actual strings, never a hash alone. Long
+// words become sliced strings over the input, so counting a word with
+// thousands of letters copies nothing.
+const counts = new Map();
 let i = 0;
 while (i < n) {
-  const b = buf[i];
-  if (b < 97 || b > 122) { i++; continue; }
+  let c = text.charCodeAt(i);
+  if (c < 97 || c > 122) { i++; continue; } // whitespace: space, tab, LF, CR
   const start = i;
-  // Boost-style hash combine per byte; the final avalanche spreads
-  // short words over the table. Equality never relies on the hash.
-  let h = 0x811c9dc5;
-  while (i < n) {
-    const c = buf[i];
-    if (c < 97 || c > 122) break;
-    h ^= c + 0x9e3779b9 + ((h << 6) >>> 0) + (h >>> 2);
-    h = Math.imul(h, 0x01000193);
+  do {
     i++;
-  }
-  const len = i - start;
-  h ^= len;
-  h ^= h >>> 16;
-  h = Math.imul(h, 0x85ebca6b);
-  h ^= h >>> 13;
-  h >>>= 0;
-  let slot = h & mask;
-  for (;;) {
-    if (starts[slot] < 0) {
-      if ((distinct + 1) * 10 > cap * 7) {
-        grow();
-        slot = h & mask;
-        while (starts[slot] >= 0) slot = (slot + 1) & mask;
-      }
-      starts[slot] = start;
-      lens[slot] = len;
-      counts[slot] = 1;
-      hashes[slot] = h;
-      distinct++;
-      break;
-    }
-    if (hashes[slot] === h && sameWord(slot, start, len)) {
-      counts[slot]++;
-      break;
-    }
-    slot = (slot + 1) & mask;
-  }
+    c = i < n ? text.charCodeAt(i) : 0;
+  } while (c >= 97 && c <= 122);
+  const word = text.substring(start, i);
+  const prev = counts.get(word);
+  counts.set(word, prev === undefined ? 1 : prev + 1);
 }
 
-// Byte-lexicographic order: letter by letter, a word that begins
-// another coming first (the shorter one wins the tie).
-function lexCmp(s1, l1, s2, l2) {
-  const m = l1 < l2 ? l1 : l2;
-  for (let k = 0; k < m; k++) {
-    const d = buf[s1 + k] - buf[s2 + k];
-    if (d !== 0) return d;
+// Select the best ten without sorting every distinct word. topW/topC are
+// parallel arrays kept sorted best-first: count descending, and for equal
+// counts the lexicographically smaller word first. A candidate is usually
+// rejected by one count comparison against the current tenth place; only
+// a tie on count needs the word comparison, and only a word that truly
+// enters the ten pays for the insertion shift. This makes the result
+// deterministic regardless of the order words first appeared in.
+const topW = [];
+const topC = [];
+// The tenth place, cached in locals: with tens of thousands of distinct
+// words almost every candidate dies on this threshold check, so it should
+// not pay for repeated array indexing. Refreshed after each insertion
+// that leaves the ten full; the threshold only ever rises (or its word
+// only ever shrinks), which is what makes one pass enough.
+let tenthCnt = -1;
+let tenthWord = '';
+for (const entry of counts) {
+  const word = entry[0];
+  const cnt = entry[1];
+  if (topW.length === 10) {
+    if (cnt < tenthCnt) continue;
+    if (cnt === tenthCnt && word > tenthWord) continue;
   }
-  return l1 - l2;
-}
-
-// Keep the best ten in rank order (count descending, word ascending).
-// Most distinct words lose to the current tenth place on count alone,
-// so the scan stays cheap however many distinct words there are.
-const topSlot = [];
-for (let slot = 0; slot < cap; slot++) {
-  if (starts[slot] < 0) continue;
-  const c = counts[slot];
-  if (topSlot.length === 10) {
-    const worst = topSlot[9];
-    if (c < counts[worst]) continue;
-    if (c === counts[worst] &&
-        lexCmp(starts[slot], lens[slot], starts[worst], lens[worst]) > 0) continue;
-  }
-  let pos = topSlot.length;
+  let pos = topW.length;
   while (pos > 0) {
-    const other = topSlot[pos - 1];
-    if (counts[other] > c) break;
-    if (counts[other] === c &&
-        lexCmp(starts[other], lens[other], starts[slot], lens[slot]) < 0) break;
+    const pc = topC[pos - 1];
+    if (pc > cnt) break;
+    if (pc === cnt && topW[pos - 1] < word) break;
     pos--;
   }
-  topSlot.splice(pos, 0, slot);
-  if (topSlot.length > 10) topSlot.length = 10;
+  topW.splice(pos, 0, word);
+  topC.splice(pos, 0, cnt);
+  if (topW.length > 10) { topW.length = 10; topC.length = 10; }
+  if (topW.length === 10) {
+    tenthCnt = topC[9];
+    tenthWord = topW[9];
+  }
 }
 
 let out = '';
-for (const slot of topSlot) {
-  out += buf.toString('latin1', starts[slot], starts[slot] + lens[slot]) +
-    ' ' + counts[slot] + '\n';
+for (let k = 0; k < topW.length; k++) {
+  out += topW[k] + ' ' + topC[k] + '\n';
 }
-writeFileSync(outDir + '/' + name.slice(0, -3) + '.out', out);
+mkdirSync(outDir, { recursive: true });
+writeFileSync(outDir + '/' + inName.slice(0, -3) + '.out', out);
